@@ -30,6 +30,7 @@
 #include <zmk/hid.h>
 #include <zmk/keymap.h>
 #include <zmk/keys.h>
+#include "temp_layer_typing_guard.h"
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
@@ -53,6 +54,7 @@ struct runtime_processor_config {
     uint8_t initial_temp_layer_layer;
     uint16_t initial_temp_layer_activation_delay_ms;
     uint16_t initial_temp_layer_deactivation_delay_ms;
+    uint32_t temp_layer_minimum_idle_ms;
     // Active layers bitmask from DT
     uint32_t initial_active_layers;
     // Axis snap default settings from DT
@@ -234,13 +236,33 @@ static void update_rotation_values(struct runtime_processor_data *data) {
             data->sin_val);
 }
 
+/* Physical edges are observed before keymap, including keys whose mouse-layer
+ * binding emits no keyboard keycode. Serialize them with queued activation. */
+K_MUTEX_DEFINE(temp_layer_typing_mutex);
+static struct temp_layer_typing_guard temp_layer_typing;
+static uint8_t temp_layer_physical_keys[(ZMK_KEYMAP_LEN + 7) / 8];
+
+static bool temp_layer_activation_allowed(struct runtime_processor_data *data) {
+    const struct runtime_processor_config *cfg = data->dev->config;
+    k_mutex_lock(&temp_layer_typing_mutex, K_FOREVER);
+    bool allowed = temp_layer_typing_allows(&temp_layer_typing, k_uptime_get(),
+                                            cfg->temp_layer_minimum_idle_ms,
+                                            data->temp_layer_activation_delay_ms,
+                                            data->last_keypress_timestamp);
+    k_mutex_unlock(&temp_layer_typing_mutex);
+    return allowed;
+}
+
 // Temp-layer layer work handlers
 static void temp_layer_activation_work_handler(struct k_work *work) {
     struct k_work_delayable *dwork = k_work_delayable_from_work(work);
     struct runtime_processor_data *data =
         CONTAINER_OF(dwork, struct runtime_processor_data, temp_layer_activation_work);
 
-    if (!data->temp_layer_enabled || data->temp_layer_layer_active) {
+    k_mutex_lock(&temp_layer_typing_mutex, K_FOREVER);
+    if (!data->temp_layer_enabled || data->temp_layer_layer_active ||
+        !temp_layer_activation_allowed(data)) {
+        k_mutex_unlock(&temp_layer_typing_mutex);
         return;
     }
 
@@ -252,6 +274,7 @@ static void temp_layer_activation_work_handler(struct k_work *work) {
     } else {
         LOG_ERR("Failed to activate temp-layer layer %d: %d", data->temp_layer_layer, ret);
     }
+    k_mutex_unlock(&temp_layer_typing_mutex);
 }
 
 static void temp_layer_deactivation_work_handler(struct k_work *work) {
@@ -899,8 +922,7 @@ static int runtime_processor_handle_event(const struct device *dev, struct input
         // Check if we should activate the layer
         if (!data->temp_layer_layer_active) {
             // Only activate if no key press within activation delay window
-            if (data->last_keypress_timestamp == 0 ||
-                (now - data->last_keypress_timestamp) >= data->temp_layer_activation_delay_ms) {
+            if (temp_layer_activation_allowed(data)) {
                 // Schedule activation
                 k_work_reschedule(&data->temp_layer_activation_work, K_NO_WAIT);
             }
@@ -1770,6 +1792,7 @@ int zmk_input_processor_runtime_get_config(const struct device *dev, const char 
             DT_INST_PROP_OR(n, temp_layer_activation_delay_ms, 100),                               \
         .initial_temp_layer_deactivation_delay_ms =                                                \
             DT_INST_PROP_OR(n, temp_layer_deactivation_delay_ms, 500),                             \
+        .temp_layer_minimum_idle_ms = DT_INST_PROP(n, temp_layer_minimum_idle_ms),                  \
         .initial_active_layers = DT_INST_PROP_OR(n, active_layers, 0),                             \
         .initial_axis_snap_mode = DT_INST_PROP_OR(n, axis_snap_mode, 0),                           \
         .initial_axis_snap_threshold = DT_INST_PROP_OR(n, axis_snap_threshold, 100),               \
@@ -2053,11 +2076,13 @@ static int keycode_state_changed_listener(const zmk_event_t *eh) {
 
     // Update last keypress timestamp for all processors
     int64_t now = k_uptime_get();
+    k_mutex_lock(&temp_layer_typing_mutex, K_FOREVER);
     for (size_t i = 0; i < runtime_processors_count; i++) {
         const struct device *dev = runtime_processors[i];
         struct runtime_processor_data *data = dev->data;
         data->last_keypress_timestamp = now;
     }
+    k_mutex_unlock(&temp_layer_typing_mutex);
 
     return ZMK_EV_EVENT_BUBBLE;
 }
@@ -2068,6 +2093,20 @@ static int position_state_changed_listener(const zmk_event_t *eh) {
     if (ev == NULL) {
         return ZMK_EV_EVENT_BUBBLE;
     }
+
+    k_mutex_lock(&temp_layer_typing_mutex, K_FOREVER);
+    if (ev->position < ZMK_KEYMAP_LEN) {
+        uint8_t *byte = &temp_layer_physical_keys[ev->position / 8];
+        uint8_t mask = BIT(ev->position % 8);
+        bool was_down = (*byte & mask) != 0;
+        if (ev->state) { *byte |= mask; } else { *byte &= ~mask; }
+        temp_layer_typing_edge(&temp_layer_typing, was_down, ev->state, k_uptime_get());
+    }
+    for (size_t i = 0; i < runtime_processors_count; i++) {
+        struct runtime_processor_data *data = runtime_processors[i]->data;
+        k_work_cancel_delayable(&data->temp_layer_activation_work);
+    }
+    k_mutex_unlock(&temp_layer_typing_mutex);
 
     // Only handle key presses
     if (!ev->state) {

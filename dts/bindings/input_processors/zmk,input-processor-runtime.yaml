@@ -88,6 +88,15 @@ properties:
     default: 500
     description: Default delay before deactivating temp-layer layer after input stops (milliseconds)
 
+  temp-layer-minimum-idle-ms:
+    type: int
+    default: 0
+    description: |
+      Minimum physical-key idle time before automatic activation. If nonzero,
+      activation is also blocked while any physical key is held, pending
+      activation is cancelled on key edges, and release restarts the idle time.
+      This firmware floor applies even when a smaller delay is saved in Studio.
+
   active-layers:
     type: int
     default: 0
