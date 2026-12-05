@@ -29,6 +29,7 @@
 #include <zmk/events/position_state_changed.h>
 #include <zmk/hid.h>
 #include <zmk/keymap.h>
+#include <zmk/matrix.h>
 #include <zmk/keys.h>
 #include "temp_layer_typing_guard.h"
 
