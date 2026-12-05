@@ -270,6 +270,12 @@ static void temp_layer_activation_work_handler(struct k_work *work) {
     int ret = zmk_keymap_layer_activate(data->temp_layer_layer, false);
     if (ret == 0) {
         data->temp_layer_layer_active = true;
+        /* Even a single sensor sample must time out. Scheduling only in the
+         * input handler misses samples processed before this queued work. */
+        if (!data->temp_layer_keep_active) {
+            k_work_reschedule(&data->temp_layer_deactivation_work,
+                              K_MSEC(data->temp_layer_deactivation_delay_ms));
+        }
         LOG_INF("Temp-layer layer %d activated", data->temp_layer_layer);
     } else {
         LOG_ERR("Failed to activate temp-layer layer %d: %d", data->temp_layer_layer, ret);
